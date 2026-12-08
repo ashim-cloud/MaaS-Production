@@ -55,7 +55,7 @@ spec:
             medium: Memory
 
         {{- if .Values.branding.enabled }}
-        # Precision branding ConfigMap (logos and favicon only)
+        # Precision branding ConfigMap
         - name: precision-zabbix-logos
           configMap:
             name: {{ .Values.branding.configMapName }}
@@ -168,6 +168,12 @@ spec:
               readOnly: true
 
             {{- if .Values.branding.enabled }}
+
+            # Precision Branding Configuration
+            - mountPath: /usr/share/zabbix/local/conf/brand.conf.php
+              name: precision-zabbix-logos
+              readOnly: true
+              subPath: brand.conf.php
 
             # Precision Full Logo
             - mountPath: /usr/share/zabbix/assets/precision-full-logo.svg
