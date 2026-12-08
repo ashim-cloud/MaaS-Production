@@ -191,7 +191,7 @@ spec:
             - mountPath: /usr/share/zabbix/favicon.ico
               name: precision-zabbix-logos
               readOnly: true
-              subPath: favicon.ico
+              subPath: precision-favicon.ico
 
             {{- end }}
 
