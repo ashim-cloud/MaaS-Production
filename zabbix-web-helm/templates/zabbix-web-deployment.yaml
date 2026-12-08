@@ -1,3 +1,4 @@
+
 {{/*
 =============================================================================
 Zabbix Web — Deployment
@@ -14,13 +15,10 @@ Secrets method: AWS SSM Parameter Store + EKS Pod Identity
   command before exec-ing docker-entrypoint.
 
   Fail-fast behaviour:
-    - ssm-init exits non-zero if the AWS call fails (no creds, AccessDenied,
-      wrong path/region) or if any required parameter is missing/empty.
-      The pod then shows Init:Error with the real AWS error in the init log.
-    - zabbix-web re-checks the files before starting, so it can never silently
-      fall back to the Unix socket / default port 5432.
-  Nothing is persisted to etcd or EC2 disk (the parameters are held in a shell
-  variable and written only to the Memory-backed emptyDir).
+    - ssm-init exits non-zero if the AWS call fails or required parameters
+      are missing/empty.
+    - zabbix-web re-checks the files before starting.
+  Nothing is persisted to etcd or EC2 disk.
 */}}
 ---
 apiVersion: apps/v1
@@ -31,51 +29,56 @@ metadata:
   labels:
     {{- include "zabbix-web.labels" . | nindent 4 }}
     app: zabbix-web
+
 spec:
   {{- if not .Values.zabbixWeb.autoscaling.enabled }}
   replicas: {{ .Values.zabbixWeb.replicaCount }}
   {{- end }}
+
   selector:
     matchLabels:
       app: zabbix-web
+
   template:
     metadata:
       labels:
         {{- include "zabbix-web.labels" . | nindent 8 }}
         app: zabbix-web
+
     spec:
       serviceAccountName: {{ include "zabbix-web.serviceAccountName" . }}
 
-      # ---- In-memory volume — secrets written here by the initContainer ------
+      # ---- Volumes ----------------------------------------------------------
       volumes:
         - name: secrets-vol
           emptyDir:
             medium: Memory
+
         {{- if .Values.branding.enabled }}
+        # Precision branding ConfigMap (logos and favicon only)
         - name: precision-zabbix-logos
           configMap:
             name: {{ .Values.branding.configMapName }}
         {{- end }}
 
-      # ---- initContainer: pull SSM parameters before zabbix-web starts -------
+      # ---- Init Container: AWS SSM ------------------------------------------
       initContainers:
         - name: ssm-init
-          # Pin a version via db.ssm.image in values.yaml (e.g. ...aws-cli:2.x.y)
           image: {{ .Values.db.ssm.image | default "public.ecr.aws/aws-cli/aws-cli:latest" | quote }}
+
           env:
             - name: AWS_DEFAULT_REGION
               value: {{ .Values.db.ssm.region | quote }}
+
           command:
             - /bin/sh
             - -c
             - |
               set -eu
+
               SSM_PATH={{ .Values.db.ssm.path | quote }}
               TAB="$(printf '\t')"
 
-              # Plain assignment (no pipe): with `set -e`, any aws failure
-              # (credentials, AccessDenied, wrong region) stops the script here
-              # and the real error is printed to the init container log.
               PARAMS="$(aws ssm get-parameters-by-path \
                 --path "$SSM_PATH" \
                 --with-decryption \
@@ -88,7 +91,7 @@ spec:
                 printf '%s' "$value" > "/secrets/$(basename "$name")"
               done
 
-              # Validate: every required parameter must exist and be non-empty
+              # Validate required parameters
               for f in host port user password dbname; do
                 if [ ! -s "/secrets/$f" ]; then
                   echo "ssm-init: ERROR missing or empty /secrets/$f (path: $SSM_PATH, region: $AWS_DEFAULT_REGION)" >&2
@@ -98,26 +101,23 @@ spec:
               done
 
               echo "ssm-init: wrote $(ls /secrets | wc -l) secret(s) from $SSM_PATH"
+
           volumeMounts:
             - name: secrets-vol
               mountPath: /secrets
 
+      # ---- Main Container ---------------------------------------------------
       containers:
         - name: zabbix-web
           image: {{ include "zabbix-web.image" . }}
 
-          # ---- DB credentials sourced from in-memory /secrets/* --------------
-          # Verifies every secret file exists, exports the env vars, then
-          # exec-replaces itself with docker-entrypoint so PID 1 is the real
-          # entrypoint (correct signal handling, no shell wrapper overhead).
           command:
             - /bin/sh
             - -c
             - |
               set -eu
 
-              # Refuse to start without DB settings (prevents silent fallback
-              # to the Unix socket / default port 5432)
+              # Verify required DB secret files
               for f in host port user password dbname; do
                 if [ ! -s "/secrets/$f" ]; then
                   echo "zabbix-web: ERROR missing /secrets/$f - ssm-init did not populate it" >&2
@@ -125,66 +125,82 @@ spec:
                 fi
               done
 
-              # Load database credentials from in-memory secrets
+              # Load DB credentials
               export DB_SERVER_HOST="$(cat /secrets/host)"
               export DB_SERVER_PORT="$(cat /secrets/port)"
               export POSTGRES_USER="$(cat /secrets/user)"
               export POSTGRES_PASSWORD="$(cat /secrets/password)"
               export POSTGRES_DB="$(cat /secrets/dbname)"
 
-              # Require SSL/TLS for PostgreSQL connections
+              # Require PostgreSQL SSL/TLS
               export PGSSLMODE=require
 
               echo "DB target: ${DB_SERVER_HOST}:${DB_SERVER_PORT} (db=${POSTGRES_DB}, user=${POSTGRES_USER})"
               echo "PostgreSQL SSL mode: $PGSSLMODE"
 
-              # Start the original Zabbix Web entrypoint
+              # Start original Zabbix Web entrypoint
               exec /usr/bin/docker-entrypoint
 
+          # ---- Environment Variables ----------------------------------------
           env:
-            # Require encrypted PostgreSQL connections
             - name: PGSSLMODE
               value: "require"
-            # Enable Zabbix frontend PostgreSQL TLS
+
             - name: ZBX_DB_ENCRYPTION
               value: "true"
+
             - name: ZBX_SERVER_HOST
               value: {{ include "zabbix-web.serverServiceName" . | quote }}
+
             - name: PHP_TZ
               value: {{ .Values.zabbixWeb.phpTz | quote }}
+
             - name: ZBX_SERVER_NAME
               value: "Prestack Monitoring"
 
           ports:
             - containerPort: {{ .Values.zabbixWeb.service.targetPort }}
 
+          # ---- Volume Mounts ------------------------------------------------
           volumeMounts:
             - name: secrets-vol
               mountPath: /secrets
               readOnly: true
+
             {{- if .Values.branding.enabled }}
+
+            # Precision Full Logo
             - mountPath: /usr/share/zabbix/assets/precision-full-logo.svg
               name: precision-zabbix-logos
               readOnly: true
               subPath: precision-full-logo.svg
+
+            # Precision Sidebar Logo
             - mountPath: /usr/share/zabbix/assets/precision-sidebar-logo.svg
               name: precision-zabbix-logos
               readOnly: true
               subPath: precision-sidebar-logo.svg
+
+            # Precision Compact Logo
             - mountPath: /usr/share/zabbix/assets/precision-compact-logo.svg
               name: precision-zabbix-logos
               readOnly: true
               subPath: precision-compact-logo.svg
+
+            # Precision Favicon
             - mountPath: /usr/share/zabbix/favicon.ico
               name: precision-zabbix-logos
               readOnly: true
               subPath: favicon.ico
+
             {{- end }}
 
+          # ---- Resources ----------------------------------------------------
           resources:
             requests:
               cpu: {{ .Values.zabbixWeb.resources.requests.cpu }}
               memory: {{ .Values.zabbixWeb.resources.requests.memory }}
+
             limits:
               cpu: {{ .Values.zabbixWeb.resources.limits.cpu }}
               memory: {{ .Values.zabbixWeb.resources.limits.memory }}
